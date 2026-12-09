@@ -1,0 +1,16 @@
+﻿_ref_portal/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+modules.order
+Module.symvers
+.tmp_versions/
+*.aux
+*.log
+*.out
+*.toc
+BaoCao_*.pdf
