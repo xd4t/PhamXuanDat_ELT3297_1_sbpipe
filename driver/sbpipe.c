@@ -2,9 +2,10 @@
 /*
  * ELT3297: sbpipe - pipe-like character device driver
  *
- * Initial skeleton evolved from simplebuf (step12.c): two independent
- * devices (/dev/sbpipe0 and /dev/sbpipe1), configurable capacity parameter,
- * stream_open(), and a basic in-memory buffer.
+ * Evolved from simplebuf (step12.c). Provides two independent in-memory
+ * stream devices (/dev/sbpipe0 and /dev/sbpipe1), each backed by a
+ * configurable ring buffer with mutex synchronization, blocking I/O,
+ * and EOF notification when all writers close.
  */
 
 #include <linux/init.h>
@@ -17,6 +18,8 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/minmax.h>
+#include <linux/mutex.h>
+#include <linux/wait.h>
 #include <linux/string.h>
 #include <linux/version.h>
 #include <linux/errno.h>
@@ -29,17 +32,24 @@
 static unsigned int capacity = SBPIPE_DEFAULT_CAPACITY;
 module_param(capacity, uint, 0444);
 MODULE_PARM_DESC(capacity,
-		 "buffer capacity in bytes per device (64..16777216, default 4096)");
+		 "ring buffer capacity in bytes per device (64..16777216, default 4096)");
 
 static int trace;
 module_param(trace, int, 0444);
 MODULE_PARM_DESC(trace, "log each callback: 0 = off, 1 = on");
 
 struct sbpipe_dev {
-	char *buf;			/* buffer storage (capacity bytes) */
-	size_t capacity;		/* buffer size in bytes            */
-	size_t count;			/* valid bytes in buffer [0, cap]  */
-	struct cdev cdev;		/* char-device registration        */
+	char *buf;			/* ring buffer storage (capacity bytes) */
+	size_t capacity;		/* buffer size in bytes                 */
+	size_t head;			/* next byte index to read [0, cap)     */
+	size_t tail;			/* next byte index to write [0, cap)    */
+	size_t count;			/* valid bytes in buffer [0, cap]       */
+	unsigned int readers;		/* open fds with FMODE_READ             */
+	unsigned int writers;		/* open fds with FMODE_WRITE            */
+	struct mutex lock;		/* protects buffer state and counters   */
+	wait_queue_head_t readq;	/* readers waiting for data or EOF      */
+	wait_queue_head_t writeq;	/* writers waiting for free space       */
+	struct cdev cdev;		/* char-device registration             */
 };
 
 static struct sbpipe_dev devs[SBPIPE_NDEVS];
@@ -63,6 +73,13 @@ static int sbpipe_open(struct inode *inode, struct file *file)
 
 	file->private_data = dev;
 
+	mutex_lock(&dev->lock);
+	if (file->f_mode & FMODE_READ)
+		dev->readers++;
+	if (file->f_mode & FMODE_WRITE)
+		WRITE_ONCE(dev->writers, dev->writers + 1);
+	mutex_unlock(&dev->lock);
+
 	if (trace)
 		pr_info("sbpipe: open dev %td (minor %u, mode 0x%x)\n",
 			dev - devs, iminor(inode),
@@ -74,6 +91,20 @@ static int sbpipe_open(struct inode *inode, struct file *file)
 static int sbpipe_release(struct inode *inode, struct file *file)
 {
 	struct sbpipe_dev *dev = file->private_data;
+	bool wake_readers = false;
+
+	mutex_lock(&dev->lock);
+	if ((file->f_mode & FMODE_READ) && dev->readers > 0)
+		dev->readers--;
+	if ((file->f_mode & FMODE_WRITE) && dev->writers > 0) {
+		WRITE_ONCE(dev->writers, dev->writers - 1);
+		if (dev->writers == 0)
+			wake_readers = true;
+	}
+	mutex_unlock(&dev->lock);
+
+	if (wake_readers)
+		wake_up_interruptible(&dev->readq);
 
 	if (trace)
 		pr_info("sbpipe: release dev %td\n", dev - devs);
@@ -85,18 +116,48 @@ static ssize_t sbpipe_read(struct file *file, char __user *buf,
 			   size_t count, loff_t *ppos)
 {
 	struct sbpipe_dev *dev = file->private_data;
-	size_t to_read;
+	size_t to_read, first, second;
 
-	if (count == 0 || dev->count == 0)
+	if (count == 0)
 		return 0;
 
-	to_read = min_t(size_t, count, dev->count);
-	if (copy_to_user(buf, dev->buf, to_read))
-		return -EFAULT;
+	if (mutex_lock_interruptible(&dev->lock))
+		return -ERESTARTSYS;
 
-	if (to_read < dev->count)
-		memmove(dev->buf, dev->buf + to_read, dev->count - to_read);
+	while (READ_ONCE(dev->count) == 0) {
+		if (READ_ONCE(dev->writers) == 0) {
+			mutex_unlock(&dev->lock);
+			return 0;	/* EOF: buffer empty and no writers */
+		}
+		mutex_unlock(&dev->lock);
+
+		if (wait_event_interruptible(dev->readq,
+					     READ_ONCE(dev->count) > 0 ||
+					     READ_ONCE(dev->writers) == 0))
+			return -ERESTARTSYS;
+
+		if (mutex_lock_interruptible(&dev->lock))
+			return -ERESTARTSYS;
+	}
+
+	to_read = min_t(size_t, count, dev->count);
+	first = min_t(size_t, to_read, dev->capacity - dev->head);
+	second = to_read - first;
+
+	if (copy_to_user(buf, dev->buf + dev->head, first)) {
+		mutex_unlock(&dev->lock);
+		return -EFAULT;
+	}
+	if (second > 0 && copy_to_user(buf + first, dev->buf, second)) {
+		mutex_unlock(&dev->lock);
+		return -EFAULT;
+	}
+
+	dev->head = (dev->head + to_read) % dev->capacity;
 	dev->count -= to_read;
+
+	mutex_unlock(&dev->lock);
+	wake_up_interruptible(&dev->writeq);
 
 	if (trace)
 		pr_info("sbpipe: read %zu bytes from dev %td\n",
@@ -109,20 +170,44 @@ static ssize_t sbpipe_write(struct file *file, const char __user *buf,
 			    size_t count, loff_t *ppos)
 {
 	struct sbpipe_dev *dev = file->private_data;
-	size_t free_space, to_write;
+	size_t free_space, to_write, first, second;
 
 	if (count == 0)
 		return 0;
 
+	if (mutex_lock_interruptible(&dev->lock))
+		return -ERESTARTSYS;
+
+	while (READ_ONCE(dev->count) == dev->capacity) {
+		mutex_unlock(&dev->lock);
+
+		if (wait_event_interruptible(dev->writeq,
+					     READ_ONCE(dev->count) < dev->capacity))
+			return -ERESTARTSYS;
+
+		if (mutex_lock_interruptible(&dev->lock))
+			return -ERESTARTSYS;
+	}
+
 	free_space = dev->capacity - dev->count;
-	if (free_space == 0)
-		return -ENOSPC;
-
 	to_write = min_t(size_t, count, free_space);
-	if (copy_from_user(dev->buf + dev->count, buf, to_write))
-		return -EFAULT;
+	first = min_t(size_t, to_write, dev->capacity - dev->tail);
+	second = to_write - first;
 
+	if (copy_from_user(dev->buf + dev->tail, buf, first)) {
+		mutex_unlock(&dev->lock);
+		return -EFAULT;
+	}
+	if (second > 0 && copy_from_user(dev->buf, buf + first, second)) {
+		mutex_unlock(&dev->lock);
+		return -EFAULT;
+	}
+
+	dev->tail = (dev->tail + to_write) % dev->capacity;
 	dev->count += to_write;
+
+	mutex_unlock(&dev->lock);
+	wake_up_interruptible(&dev->readq);
 
 	if (trace)
 		pr_info("sbpipe: write %zu bytes to dev %td\n",
@@ -178,7 +263,14 @@ static int __init sbpipe_init(void)
 			goto err_devices;
 		}
 		devs[i].capacity = capacity;
+		devs[i].head = 0;
+		devs[i].tail = 0;
 		devs[i].count = 0;
+		devs[i].readers = 0;
+		devs[i].writers = 0;
+		mutex_init(&devs[i].lock);
+		init_waitqueue_head(&devs[i].readq);
+		init_waitqueue_head(&devs[i].writeq);
 
 		cdev_init(&devs[i].cdev, &sbpipe_fops);
 		devs[i].cdev.owner = THIS_MODULE;
@@ -201,12 +293,14 @@ static int __init sbpipe_init(void)
 err_cdev:
 	cdev_del(&devs[i].cdev);
 err_buf:
+	mutex_destroy(&devs[i].lock);
 	kvfree(devs[i].buf);
 	devs[i].buf = NULL;
 err_devices:
 	while (--i >= 0) {
 		device_destroy(sbpipe_class, sbpipe_devt(i));
 		cdev_del(&devs[i].cdev);
+		mutex_destroy(&devs[i].lock);
 		kvfree(devs[i].buf);
 		devs[i].buf = NULL;
 	}
@@ -223,6 +317,7 @@ static void __exit sbpipe_exit(void)
 	while (--i >= 0) {
 		device_destroy(sbpipe_class, sbpipe_devt(i));
 		cdev_del(&devs[i].cdev);
+		mutex_destroy(&devs[i].lock);
 		kvfree(devs[i].buf);
 		devs[i].buf = NULL;
 	}
@@ -236,4 +331,4 @@ module_exit(sbpipe_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("ELT3297 Student");
-MODULE_DESCRIPTION("sbpipe: pipe-like character device driver");
+MODULE_DESCRIPTION("sbpipe: pipe-like character device driver with ring buffer and synchronization");
