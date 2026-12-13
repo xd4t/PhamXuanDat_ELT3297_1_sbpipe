@@ -4,8 +4,12 @@
  *
  * Evolved from simplebuf (step12.c). Provides two independent in-memory
  * stream devices (/dev/sbpipe0 and /dev/sbpipe1), each backed by a
- * configurable ring buffer with mutex synchronization, blocking I/O,
- * and EOF notification when all writers close.
+ * configurable ring buffer with mutex synchronization, blocking/non-blocking
+ * I/O, poll() support, and atomic writes up to 64 bytes.
+ *
+ * Optional fault-injection build flag (disabled by default):
+ *   -DSBPIPE_BUG_NOLOCK : omit mutex locking in read()/write() to verify
+ *                         that concurrency tests detect real race bugs.
  */
 
 #include <linux/init.h>
@@ -20,6 +24,7 @@
 #include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+#include <linux/poll.h>
 #include <linux/string.h>
 #include <linux/version.h>
 #include <linux/errno.h>
@@ -28,6 +33,7 @@
 #define SBPIPE_DEFAULT_CAPACITY	4096U
 #define SBPIPE_MIN_CAPACITY	64U
 #define SBPIPE_MAX_CAPACITY	(16U * 1024U * 1024U)
+#define SBPIPE_ATOMIC_LIMIT	64U
 
 static unsigned int capacity = SBPIPE_DEFAULT_CAPACITY;
 module_param(capacity, uint, 0444);
@@ -59,6 +65,25 @@ static struct class *sbpipe_class;
 static dev_t sbpipe_devt(int i)
 {
 	return MKDEV(MAJOR(base_dev), MINOR(base_dev) + i);
+}
+
+static inline int sbpipe_rw_lock(struct sbpipe_dev *dev)
+{
+#ifdef SBPIPE_BUG_NOLOCK
+	(void)dev;
+	return 0;
+#else
+	return mutex_lock_interruptible(&dev->lock);
+#endif
+}
+
+static inline void sbpipe_rw_unlock(struct sbpipe_dev *dev)
+{
+#ifdef SBPIPE_BUG_NOLOCK
+	(void)dev;
+#else
+	mutex_unlock(&dev->lock);
+#endif
 }
 
 static int sbpipe_open(struct inode *inode, struct file *file)
@@ -116,47 +141,60 @@ static ssize_t sbpipe_read(struct file *file, char __user *buf,
 			   size_t count, loff_t *ppos)
 {
 	struct sbpipe_dev *dev = file->private_data;
-	size_t to_read, first, second;
+	size_t avail, head, to_read, first, second;
 
 	if (count == 0)
 		return 0;
 
-	if (mutex_lock_interruptible(&dev->lock))
+	if (sbpipe_rw_lock(dev))
 		return -ERESTARTSYS;
 
 	while (READ_ONCE(dev->count) == 0) {
 		if (READ_ONCE(dev->writers) == 0) {
-			mutex_unlock(&dev->lock);
+			sbpipe_rw_unlock(dev);
 			return 0;	/* EOF: buffer empty and no writers */
 		}
-		mutex_unlock(&dev->lock);
+		if (file->f_flags & O_NONBLOCK) {
+			sbpipe_rw_unlock(dev);
+			return -EAGAIN;
+		}
+		sbpipe_rw_unlock(dev);
 
 		if (wait_event_interruptible(dev->readq,
 					     READ_ONCE(dev->count) > 0 ||
 					     READ_ONCE(dev->writers) == 0))
 			return -ERESTARTSYS;
 
-		if (mutex_lock_interruptible(&dev->lock))
+		if (sbpipe_rw_lock(dev))
 			return -ERESTARTSYS;
 	}
 
-	to_read = min_t(size_t, count, dev->count);
-	first = min_t(size_t, to_read, dev->capacity - dev->head);
+	avail = READ_ONCE(dev->count);
+	if (avail > dev->capacity)
+		avail = dev->capacity;
+	head = READ_ONCE(dev->head) % dev->capacity;
+
+	to_read = min_t(size_t, count, avail);
+	first = min_t(size_t, to_read, dev->capacity - head);
 	second = to_read - first;
 
-	if (copy_to_user(buf, dev->buf + dev->head, first)) {
-		mutex_unlock(&dev->lock);
+	/* Copy to user before advancing head/count so -EFAULT leaves buffer intact */
+	if (copy_to_user(buf, dev->buf + head, first)) {
+		sbpipe_rw_unlock(dev);
 		return -EFAULT;
 	}
 	if (second > 0 && copy_to_user(buf + first, dev->buf, second)) {
-		mutex_unlock(&dev->lock);
+		sbpipe_rw_unlock(dev);
 		return -EFAULT;
 	}
 
-	dev->head = (dev->head + to_read) % dev->capacity;
-	dev->count -= to_read;
+	WRITE_ONCE(dev->head, (head + to_read) % dev->capacity);
+	if (dev->count >= to_read)
+		WRITE_ONCE(dev->count, dev->count - to_read);
+	else
+		WRITE_ONCE(dev->count, 0);
 
-	mutex_unlock(&dev->lock);
+	sbpipe_rw_unlock(dev);
 	wake_up_interruptible(&dev->writeq);
 
 	if (trace)
@@ -170,43 +208,76 @@ static ssize_t sbpipe_write(struct file *file, const char __user *buf,
 			    size_t count, loff_t *ppos)
 {
 	struct sbpipe_dev *dev = file->private_data;
-	size_t free_space, to_write, first, second;
+	char stack_tmp[SBPIPE_ATOMIC_LIMIT];
+	char *tmp;
+	size_t need, used, free_space, tail, to_write, first, second, new_count;
 
 	if (count == 0)
 		return 0;
 
-	if (mutex_lock_interruptible(&dev->lock))
+	/* Writes <= 64 bytes are atomic: require full space before committing */
+	need = (count <= SBPIPE_ATOMIC_LIMIT) ? count : 1;
+
+	if (sbpipe_rw_lock(dev))
 		return -ERESTARTSYS;
 
-	while (READ_ONCE(dev->count) == dev->capacity) {
-		mutex_unlock(&dev->lock);
+	for (;;) {
+		used = READ_ONCE(dev->count);
+		free_space = (used < dev->capacity) ? (dev->capacity - used) : 0;
+		if (free_space >= need)
+			break;
+
+		if (file->f_flags & O_NONBLOCK) {
+			sbpipe_rw_unlock(dev);
+			return -EAGAIN;
+		}
+		sbpipe_rw_unlock(dev);
 
 		if (wait_event_interruptible(dev->writeq,
-					     READ_ONCE(dev->count) < dev->capacity))
+					     READ_ONCE(dev->count) <= dev->capacity - need))
 			return -ERESTARTSYS;
 
-		if (mutex_lock_interruptible(&dev->lock))
+		if (sbpipe_rw_lock(dev))
 			return -ERESTARTSYS;
 	}
 
-	free_space = dev->capacity - dev->count;
 	to_write = min_t(size_t, count, free_space);
-	first = min_t(size_t, to_write, dev->capacity - dev->tail);
+	if (to_write <= sizeof(stack_tmp)) {
+		tmp = stack_tmp;
+	} else {
+		tmp = kvmalloc(to_write, GFP_KERNEL);
+		if (!tmp) {
+			sbpipe_rw_unlock(dev);
+			return -ENOMEM;
+		}
+	}
+
+	/* Stage from user space first so -EFAULT leaves ring buffer untouched */
+	if (copy_from_user(tmp, buf, to_write)) {
+		if (tmp != stack_tmp)
+			kvfree(tmp);
+		sbpipe_rw_unlock(dev);
+		return -EFAULT;
+	}
+
+	tail = READ_ONCE(dev->tail) % dev->capacity;
+	first = min_t(size_t, to_write, dev->capacity - tail);
 	second = to_write - first;
 
-	if (copy_from_user(dev->buf + dev->tail, buf, first)) {
-		mutex_unlock(&dev->lock);
-		return -EFAULT;
-	}
-	if (second > 0 && copy_from_user(dev->buf, buf + first, second)) {
-		mutex_unlock(&dev->lock);
-		return -EFAULT;
-	}
+	memcpy(dev->buf + tail, tmp, first);
+	if (second > 0)
+		memcpy(dev->buf, tmp + first, second);
 
-	dev->tail = (dev->tail + to_write) % dev->capacity;
-	dev->count += to_write;
+	WRITE_ONCE(dev->tail, (tail + to_write) % dev->capacity);
+	new_count = dev->count + to_write;
+	if (new_count > dev->capacity)
+		new_count = dev->capacity;
+	WRITE_ONCE(dev->count, new_count);
 
-	mutex_unlock(&dev->lock);
+	if (tmp != stack_tmp)
+		kvfree(tmp);
+
+	sbpipe_rw_unlock(dev);
 	wake_up_interruptible(&dev->readq);
 
 	if (trace)
@@ -216,12 +287,33 @@ static ssize_t sbpipe_write(struct file *file, const char __user *buf,
 	return (ssize_t)to_write;
 }
 
+static __poll_t sbpipe_poll(struct file *file, poll_table *wait)
+{
+	struct sbpipe_dev *dev = file->private_data;
+	__poll_t mask = 0;
+
+	poll_wait(file, &dev->readq, wait);
+	poll_wait(file, &dev->writeq, wait);
+
+	mutex_lock(&dev->lock);
+	if (dev->count > 0)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (dev->count < dev->capacity)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	if (dev->count == 0 && dev->writers == 0)
+		mask |= EPOLLHUP;
+	mutex_unlock(&dev->lock);
+
+	return mask;
+}
+
 static const struct file_operations sbpipe_fops = {
 	.owner		= THIS_MODULE,
 	.open		= sbpipe_open,
 	.release	= sbpipe_release,
 	.read		= sbpipe_read,
 	.write		= sbpipe_write,
+	.poll		= sbpipe_poll,
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
 	.llseek		= no_llseek,
 #endif
@@ -288,6 +380,9 @@ static int __init sbpipe_init(void)
 
 	pr_info("sbpipe: loaded, %d devices at %u:%u (capacity=%u, trace=%d)\n",
 		SBPIPE_NDEVS, MAJOR(base_dev), MINOR(base_dev), capacity, trace);
+#ifdef SBPIPE_BUG_NOLOCK
+	pr_info("sbpipe: fault-injection mode active (SBPIPE_BUG_NOLOCK)\n");
+#endif
 	return 0;
 
 err_cdev:
