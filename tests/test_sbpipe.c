@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,10 +23,15 @@
 #define DEFAULT_DEV1      "/dev/sbpipe1"
 #define DEFAULT_CAPACITY  4096U
 #define ATOMIC_WRITE_MAX  64U
+#define SBPIPE_PKT_MAGIC  0x53425031U /* "SBP1" */
+#define MAX_TRACKED_SEQ   500000000ULL
 
 static const char *g_dev0 = DEFAULT_DEV0;
 static const char *g_dev1 = DEFAULT_DEV1;
 static size_t g_capacity = DEFAULT_CAPACITY;
+static int g_stress_duration = 60;
+static int g_stress_writers = 4;
+static int g_stress_readers = 4;
 
 /* -------------------------------------------------------------------------
  * Utility helpers
@@ -132,6 +138,38 @@ static ssize_t read_exact_blocking(int fd, uint8_t *buf, size_t len)
 		return -1;
 	}
 	return (ssize_t)total;
+}
+
+/* IEEE 802.3 CRC-32 */
+static uint32_t g_crc32_table[256];
+static bool g_crc32_ready = false;
+
+static void crc32_init(void)
+{
+	if (g_crc32_ready)
+		return;
+	for (uint32_t i = 0; i < 256U; i++) {
+		uint32_t c = i;
+
+		for (int j = 0; j < 8; j++) {
+			if (c & 1U)
+				c = 0xEDB88320U ^ (c >> 1);
+			else
+				c >>= 1;
+		}
+		g_crc32_table[i] = c;
+	}
+	g_crc32_ready = true;
+}
+
+static uint32_t crc32_calc(const void *data, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)data;
+	uint32_t c = 0xFFFFFFFFU;
+
+	for (size_t i = 0; i < len; i++)
+		c = g_crc32_table[(c ^ p[i]) & 0xFFU] ^ (c >> 8);
+	return c ^ 0xFFFFFFFFU;
 }
 
 /* -------------------------------------------------------------------------
@@ -1578,6 +1616,375 @@ out:
 }
 
 /* -------------------------------------------------------------------------
+ * TC-15: Multi-threaded stress test (default 4 writers + 4 readers, >= 60s)
+ *        Self-verifying 64B packets: magic(4) + writer_id(4) + seq(8) + payload(44) + crc32(4)
+ * ------------------------------------------------------------------------- */
+struct __attribute__((packed)) sbpipe_packet {
+	uint32_t magic;
+	uint32_t writer_id;
+	uint64_t seq;
+	uint8_t payload[44];
+	uint32_t crc32;
+};
+
+_Static_assert(sizeof(struct sbpipe_packet) == 64, "sbpipe_packet must be exactly 64 bytes");
+
+struct writer_tracker {
+	pthread_mutex_t lock;
+	uint64_t *bits;
+	uint64_t cap_bits;
+	uint64_t total_received;
+	uint64_t dup_count;
+	uint64_t corrupt_seq_count;
+	uint64_t oom_count;
+};
+
+static int tracker_init(struct writer_tracker *t)
+{
+	memset(t, 0, sizeof(*t));
+	if (pthread_mutex_init(&t->lock, NULL) != 0)
+		return -1;
+	t->cap_bits = 65536ULL;
+	t->bits = calloc((size_t)(t->cap_bits / 64ULL), sizeof(uint64_t));
+	if (!t->bits) {
+		pthread_mutex_destroy(&t->lock);
+		return -1;
+	}
+	return 0;
+}
+
+static void tracker_destroy(struct writer_tracker *t)
+{
+	free(t->bits);
+	pthread_mutex_destroy(&t->lock);
+}
+
+static void tracker_mark(struct writer_tracker *t, uint64_t seq)
+{
+	pthread_mutex_lock(&t->lock);
+
+	if (seq >= MAX_TRACKED_SEQ) {
+		t->corrupt_seq_count++;
+		pthread_mutex_unlock(&t->lock);
+		return;
+	}
+
+	if (seq >= t->cap_bits) {
+		uint64_t new_cap = t->cap_bits;
+
+		while (new_cap <= seq)
+			new_cap *= 2ULL;
+
+		uint64_t old_words = t->cap_bits / 64ULL;
+		uint64_t new_words = new_cap / 64ULL;
+		uint64_t *nb = realloc(t->bits, (size_t)new_words * sizeof(uint64_t));
+
+		if (!nb) {
+			t->oom_count++;
+			pthread_mutex_unlock(&t->lock);
+			return;
+		}
+		memset(nb + old_words, 0, (size_t)(new_words - old_words) * sizeof(uint64_t));
+		t->bits = nb;
+		t->cap_bits = new_cap;
+	}
+
+	uint64_t word = seq >> 6;
+	uint64_t mask = 1ULL << (seq & 63ULL);
+
+	if (t->bits[word] & mask) {
+		t->dup_count++;
+	} else {
+		t->bits[word] |= mask;
+		t->total_received++;
+	}
+
+	pthread_mutex_unlock(&t->lock);
+}
+
+struct stress_shared {
+	uint32_t num_writers;
+	uint32_t num_readers;
+	uint64_t deadline_ms;
+	pthread_barrier_t barrier;
+	struct writer_tracker *trackers;
+	uint64_t *sent_counts;
+	atomic_uint_fast64_t write_errors;
+	atomic_uint_fast64_t read_errors;
+	atomic_uint_fast64_t short_reads;
+	atomic_uint_fast64_t bad_magic;
+	atomic_uint_fast64_t bad_writer_id;
+	atomic_uint_fast64_t bad_crc;
+};
+
+struct stress_worker_arg {
+	uint32_t id;
+	struct stress_shared *sh;
+};
+
+static void fill_packet(struct sbpipe_packet *pkt, uint32_t wid, uint64_t seq)
+{
+	pkt->magic = SBPIPE_PKT_MAGIC;
+	pkt->writer_id = wid;
+	pkt->seq = seq;
+
+	uint64_t state = ((uint64_t)wid << 32) ^ (seq * 0x9E3779B97F4A7C15ULL) ^ 0xA5A55A5AULL;
+	for (size_t i = 0; i < sizeof(pkt->payload); i++) {
+		state ^= state >> 12;
+		state ^= state << 25;
+		state ^= state >> 27;
+		pkt->payload[i] = (uint8_t)((state * 0x2545F4914F6CDD1DULL) >> 56);
+	}
+	pkt->crc32 = crc32_calc(pkt, offsetof(struct sbpipe_packet, crc32));
+}
+
+static void *stress_writer_fn(void *arg)
+{
+	struct stress_worker_arg *wa = (struct stress_worker_arg *)arg;
+	struct stress_shared *sh = wa->sh;
+	struct sbpipe_packet pkt;
+	uint64_t seq = 0;
+	int fd = open(g_dev0, O_WRONLY);
+
+	pthread_barrier_wait(&sh->barrier);
+
+	if (fd < 0) {
+		atomic_fetch_add(&sh->write_errors, 1);
+		return NULL;
+	}
+
+	for (;;) {
+		if (seq >= 1000ULL && (seq & 0x3FFULL) == 0ULL) {
+			if (monotonic_ms() >= sh->deadline_ms)
+				break;
+		}
+
+		fill_packet(&pkt, wa->id, seq);
+
+		ssize_t n;
+		do {
+			n = write(fd, &pkt, sizeof(pkt));
+		} while (n < 0 && errno == EINTR);
+
+		if (n != (ssize_t)sizeof(pkt)) {
+			atomic_fetch_add(&sh->write_errors, 1);
+			break;
+		}
+		seq++;
+	}
+
+	sh->sent_counts[wa->id] = seq;
+	close(fd);
+	return NULL;
+}
+
+static void *stress_reader_fn(void *arg)
+{
+	struct stress_worker_arg *ra = (struct stress_worker_arg *)arg;
+	struct stress_shared *sh = ra->sh;
+	struct sbpipe_packet pkt;
+	int fd = open(g_dev0, O_RDONLY);
+
+	pthread_barrier_wait(&sh->barrier);
+
+	if (fd < 0) {
+		atomic_fetch_add(&sh->read_errors, 1);
+		return NULL;
+	}
+
+	for (;;) {
+		ssize_t n = read(fd, &pkt, sizeof(pkt));
+
+		if (n == 0)
+			break;
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			atomic_fetch_add(&sh->read_errors, 1);
+			break;
+		}
+		if (n != (ssize_t)sizeof(pkt)) {
+			atomic_fetch_add(&sh->short_reads, 1);
+			continue;
+		}
+		if (pkt.magic != SBPIPE_PKT_MAGIC) {
+			atomic_fetch_add(&sh->bad_magic, 1);
+			continue;
+		}
+		if (pkt.writer_id >= sh->num_writers) {
+			atomic_fetch_add(&sh->bad_writer_id, 1);
+			continue;
+		}
+		uint32_t expect_crc = crc32_calc(&pkt, offsetof(struct sbpipe_packet, crc32));
+		if (pkt.crc32 != expect_crc) {
+			atomic_fetch_add(&sh->bad_crc, 1);
+			continue;
+		}
+
+		tracker_mark(&sh->trackers[pkt.writer_id], pkt.seq);
+	}
+
+	close(fd);
+	return NULL;
+}
+
+static int test_tc15_stress(void)
+{
+	struct stress_shared sh;
+	pthread_t *wtids = NULL, *rtids = NULL;
+	struct stress_worker_arg *wargs = NULL, *rargs = NULL;
+	uint32_t W = (uint32_t)g_stress_writers;
+	uint32_t R = (uint32_t)g_stress_readers;
+	int rc = -1;
+
+	printf("[RUN ] TC-15: Stress test (%u writers + %u readers, duration=%ds, 64B CRC32 packets)\n",
+	       W, R, g_stress_duration);
+
+	if (W == 0 || R == 0 || g_stress_duration <= 0) {
+		fprintf(stderr, "  FAIL: invalid stress parameters\n");
+		return -1;
+	}
+
+	crc32_init();
+
+	if (drain_device(g_dev0) != 0) {
+		fprintf(stderr, "  FAIL: drain_device failed\n");
+		return -1;
+	}
+
+	memset(&sh, 0, sizeof(sh));
+	sh.num_writers = W;
+	sh.num_readers = R;
+	atomic_init(&sh.write_errors, 0);
+	atomic_init(&sh.read_errors, 0);
+	atomic_init(&sh.short_reads, 0);
+	atomic_init(&sh.bad_magic, 0);
+	atomic_init(&sh.bad_writer_id, 0);
+	atomic_init(&sh.bad_crc, 0);
+
+	sh.trackers = calloc(W, sizeof(*sh.trackers));
+	sh.sent_counts = calloc(W, sizeof(*sh.sent_counts));
+	wtids = calloc(W, sizeof(*wtids));
+	rtids = calloc(R, sizeof(*rtids));
+	wargs = calloc(W, sizeof(*wargs));
+	rargs = calloc(R, sizeof(*rargs));
+
+	if (!sh.trackers || !sh.sent_counts || !wtids || !rtids || !wargs || !rargs) {
+		fprintf(stderr, "  FAIL: allocation failed\n");
+		goto cleanup_alloc;
+	}
+
+	uint32_t inited_trackers = 0;
+	for (uint32_t i = 0; i < W; i++) {
+		if (tracker_init(&sh.trackers[i]) != 0) {
+			fprintf(stderr, "  FAIL: tracker_init failed\n");
+			goto cleanup_trackers;
+		}
+		inited_trackers++;
+	}
+
+	if (pthread_barrier_init(&sh.barrier, NULL, W + R) != 0) {
+		fprintf(stderr, "  FAIL: pthread_barrier_init failed\n");
+		goto cleanup_trackers;
+	}
+
+	uint64_t t_start = monotonic_ms();
+	sh.deadline_ms = t_start + (uint64_t)g_stress_duration * 1000ULL;
+
+	for (uint32_t i = 0; i < R; i++) {
+		rargs[i].id = i;
+		rargs[i].sh = &sh;
+		if (pthread_create(&rtids[i], NULL, stress_reader_fn, &rargs[i]) != 0) {
+			fprintf(stderr, "  FAIL: reader thread %u create failed\n", i);
+			return -1;
+		}
+	}
+	for (uint32_t i = 0; i < W; i++) {
+		wargs[i].id = i;
+		wargs[i].sh = &sh;
+		if (pthread_create(&wtids[i], NULL, stress_writer_fn, &wargs[i]) != 0) {
+			fprintf(stderr, "  FAIL: writer thread %u create failed\n", i);
+			return -1;
+		}
+	}
+
+	for (uint32_t i = 0; i < W; i++)
+		pthread_join(wtids[i], NULL);
+	for (uint32_t i = 0; i < R; i++)
+		pthread_join(rtids[i], NULL);
+
+	uint64_t elapsed_ms = monotonic_ms() - t_start;
+	pthread_barrier_destroy(&sh.barrier);
+
+	/* Verify every single (writer_id, seq) was received exactly once */
+	uint64_t total_sent = 0;
+	uint64_t total_recv = 0;
+	uint64_t total_dups = 0;
+	uint64_t total_missing = 0;
+	uint64_t total_corrupt_seq = 0;
+	uint64_t total_oom = 0;
+
+	for (uint32_t w = 0; w < W; w++) {
+		uint64_t sent = sh.sent_counts[w];
+		struct writer_tracker *t = &sh.trackers[w];
+
+		total_sent += sent;
+		total_recv += t->total_received;
+		total_dups += t->dup_count;
+		total_corrupt_seq += t->corrupt_seq_count;
+		total_oom += t->oom_count;
+
+		for (uint64_t s = 0; s < sent; s++) {
+			if (s >= t->cap_bits || !(t->bits[s >> 6] & (1ULL << (s & 63ULL))))
+				total_missing++;
+		}
+	}
+
+	uint64_t werr = atomic_load(&sh.write_errors);
+	uint64_t rerr = atomic_load(&sh.read_errors);
+	uint64_t sreads = atomic_load(&sh.short_reads);
+	uint64_t bmagic = atomic_load(&sh.bad_magic);
+	uint64_t bwid = atomic_load(&sh.bad_writer_id);
+	uint64_t bcrc = atomic_load(&sh.bad_crc);
+
+	double mb = (double)(total_sent * sizeof(struct sbpipe_packet)) / (1024.0 * 1024.0);
+	double secs = elapsed_ms > 0 ? (double)elapsed_ms / 1000.0 : 0.001;
+
+	printf("  Stats: elapsed=%.2fs, sent=%" PRIu64 " pkts (%.2f MB, %.2f MB/s), recv=%" PRIu64 " pkts\n",
+	       secs, total_sent, mb, mb / secs, total_recv);
+	printf("  Errors: write=%" PRIu64 " read=%" PRIu64 " short=%" PRIu64
+	       " magic=%" PRIu64 " wid=%" PRIu64 " crc=%" PRIu64
+	       " dup=%" PRIu64 " missing=%" PRIu64 " corrupt_seq=%" PRIu64 " oom=%" PRIu64 "\n",
+	       werr, rerr, sreads, bmagic, bwid, bcrc,
+	       total_dups, total_missing, total_corrupt_seq, total_oom);
+
+	if (total_sent == 0 || werr != 0 || rerr != 0 || sreads != 0 ||
+	    bmagic != 0 || bwid != 0 || bcrc != 0 || total_dups != 0 ||
+	    total_missing != 0 || total_corrupt_seq != 0 || total_oom != 0 ||
+	    total_recv != total_sent) {
+		fprintf(stderr, "  FAIL: TC-15 integrity verification failed\n");
+		rc = -1;
+	} else {
+		printf("[PASS] TC-15 (0 lost, 0 duplicate, 0 corrupted across %" PRIu64 " packets)\n",
+		       total_recv);
+		rc = 0;
+	}
+
+cleanup_trackers:
+	for (uint32_t i = 0; i < inited_trackers; i++)
+		tracker_destroy(&sh.trackers[i]);
+cleanup_alloc:
+	free(sh.trackers);
+	free(sh.sent_counts);
+	free(wtids);
+	free(rtids);
+	free(wargs);
+	free(rargs);
+	(void)drain_device(g_dev0);
+	return rc;
+}
+
+/* -------------------------------------------------------------------------
  * Test registry & CLI
  * ------------------------------------------------------------------------- */
 struct test_entry {
@@ -1599,15 +2006,19 @@ static const struct test_entry g_tests[] = {
 	{ "TC-11", test_tc11_signal_eintr },
 	{ "TC-12", test_tc12_efault_buffer_unchanged },
 	{ "TC-13", test_tc13_poll },
+	{ "TC-15", test_tc15_stress },
 };
 
 static void print_usage(const char *prog)
 {
 	printf("Usage: %s [options]\n"
 	       "Options:\n"
-	       "  --test TC-XX     Run a single test (TC-01..TC-13)\n"
+	       "  --test TC-XX     Run a single test (TC-01..TC-13, TC-15)\n"
 	       "  --all            Run all C test cases (default)\n"
 	       "  --capacity N     Expected ring buffer capacity in bytes (default: 4096)\n"
+	       "  --duration N     Stress test (TC-15) duration in seconds (default: 60)\n"
+	       "  --writers W      Stress test writer threads (default: 4)\n"
+	       "  --readers R      Stress test reader threads (default: 4)\n"
 	       "  --dev0 PATH      Device 0 path (default: /dev/sbpipe0)\n"
 	       "  --dev1 PATH      Device 1 path (default: /dev/sbpipe1)\n"
 	       "  --help           Show this help\n",
@@ -1630,6 +2041,12 @@ int main(int argc, char **argv)
 			single_test = NULL;
 		} else if (strcmp(argv[i], "--capacity") == 0 && i + 1 < argc) {
 			g_capacity = (size_t)strtoull(argv[++i], NULL, 10);
+		} else if (strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
+			g_stress_duration = atoi(argv[++i]);
+		} else if (strcmp(argv[i], "--writers") == 0 && i + 1 < argc) {
+			g_stress_writers = atoi(argv[++i]);
+		} else if (strcmp(argv[i], "--readers") == 0 && i + 1 < argc) {
+			g_stress_readers = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--dev0") == 0 && i + 1 < argc) {
 			g_dev0 = argv[++i];
 		} else if (strcmp(argv[i], "--dev1") == 0 && i + 1 < argc) {
