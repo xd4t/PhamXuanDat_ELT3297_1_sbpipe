@@ -23,7 +23,7 @@
 #define DEFAULT_DEV1      "/dev/sbpipe1"
 #define DEFAULT_CAPACITY  4096U
 #define ATOMIC_WRITE_MAX  64U
-#define SBPIPE_PKT_MAGIC  0x53425031U /* "SBP1" */
+#define SBPIPE_PKT_MAGIC  0x53425031U
 #define MAX_TRACKED_SEQ   500000000ULL
 
 static const char *g_dev0 = DEFAULT_DEV0;
@@ -32,10 +32,6 @@ static size_t g_capacity = DEFAULT_CAPACITY;
 static int g_stress_duration = 60;
 static int g_stress_writers = 4;
 static int g_stress_readers = 4;
-
-/* -------------------------------------------------------------------------
- * Utility helpers
- * ------------------------------------------------------------------------- */
 
 static uint64_t monotonic_ms(void)
 {
@@ -140,7 +136,6 @@ static ssize_t read_exact_blocking(int fd, uint8_t *buf, size_t len)
 	return (ssize_t)total;
 }
 
-/* IEEE 802.3 CRC-32 */
 static uint32_t g_crc32_table[256];
 static bool g_crc32_ready = false;
 
@@ -172,9 +167,7 @@ static uint32_t crc32_calc(const void *data, size_t len)
 	return c ^ 0xFFFFFFFFU;
 }
 
-/* -------------------------------------------------------------------------
- * TC-01: Auto-create /dev/sbpipe0, /dev/sbpipe1 & complete independence
- * ------------------------------------------------------------------------- */
+/* TC-01: tu tao /dev/sbpipe0, /dev/sbpipe1 va doc lap trang thai */
 static int test_tc01_devices_independent(void)
 {
 	struct stat st0, st1;
@@ -236,7 +229,6 @@ static int test_tc01_devices_independent(void)
 		goto out;
 	}
 
-	/* Fill sbpipe0 to full capacity; sbpipe1 must remain completely unaffected */
 	fill = malloc(g_capacity);
 	if (!fill) {
 		fprintf(stderr, "  FAIL: malloc failed\n");
@@ -256,7 +248,6 @@ static int test_tc01_devices_independent(void)
 		goto out;
 	}
 
-	/* sbpipe1 must still accept writes and reads immediately */
 	if (write(fd1, "PING", 4) != 4) {
 		fprintf(stderr, "  FAIL: write to sbpipe1 failed while sbpipe0 is full (errno=%d)\n",
 			errno);
@@ -283,9 +274,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-02: Module parameter capacity (default 4096 and custom e.g. 256)
- * ------------------------------------------------------------------------- */
+/* TC-02: kiem tra tham so capacity */
 static int test_tc02_capacity(void)
 {
 	int fd = -1;
@@ -317,7 +306,6 @@ static int test_tc02_capacity(void)
 		goto out;
 	}
 
-	/* Write byte-by-byte / small chunks until EAGAIN to measure exact capacity */
 	while (written < g_capacity + 64U) {
 		n = write(fd, &wbuf[written], 1);
 		if (n == 1) {
@@ -338,7 +326,6 @@ static int test_tc02_capacity(void)
 		goto out;
 	}
 
-	/* Read back all bytes and verify integrity */
 	size_t total_read = 0;
 	while (total_read < g_capacity) {
 		n = read(fd, rbuf + total_read, g_capacity - total_read);
@@ -377,9 +364,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-03: lseek() returns -1 with errno == ESPIPE
- * ------------------------------------------------------------------------- */
+/* TC-03: lseek tra ve -1 voi errno = ESPIPE */
 static int test_tc03_lseek_espipe(void)
 {
 	const char *devs[2] = { g_dev0, g_dev1 };
@@ -413,9 +398,7 @@ static int test_tc03_lseek_espipe(void)
 	return 0;
 }
 
-/* -------------------------------------------------------------------------
- * TC-04: read() with data (FIFO order, consumed on read, partial reads, wrap)
- * ------------------------------------------------------------------------- */
+/* TC-04: doc theo FIFO, doc tung phan va xoay vong */
 static int test_tc04_read_fifo_partial(void)
 {
 	int wfd = -1, rfd = -1;
@@ -444,28 +427,24 @@ static int test_tc04_read_fifo_partial(void)
 		goto out;
 	}
 
-	/* Partial read 1: 50 bytes */
 	n = read(rfd, dst, 50);
 	if (n != 50 || memcmp(dst, src, 50) != 0) {
 		fprintf(stderr, "  FAIL: partial read 1 expected 50B, got %zd\n", n);
 		goto out;
 	}
 
-	/* Partial read 2: 75 bytes */
 	n = read(rfd, dst, 75);
 	if (n != 75 || memcmp(dst, src + 50, 75) != 0) {
 		fprintf(stderr, "  FAIL: partial read 2 expected 75B, got %zd\n", n);
 		goto out;
 	}
 
-	/* Partial read 3: ask for 200 bytes, only 75 remain */
 	n = read(rfd, dst, 200);
 	if (n != 75 || memcmp(dst, src + 125, 75) != 0) {
 		fprintf(stderr, "  FAIL: partial read 3 expected 75B, got %zd\n", n);
 		goto out;
 	}
 
-	/* Buffer must now be empty */
 	errno = 0;
 	n = read(rfd, dst, 16);
 	if (n != -1 || errno != EAGAIN) {
@@ -474,7 +453,6 @@ static int test_tc04_read_fifo_partial(void)
 		goto out;
 	}
 
-	/* Ring buffer wrap-around test */
 	size_t chunk_a = (g_capacity * 3U) / 4U;
 	size_t chunk_b = g_capacity / 2U;
 	size_t chunk_c = (g_capacity * 5U) / 8U;
@@ -524,9 +502,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-05: read() when empty & writer open -> sleeps -> wakes on data
- * ------------------------------------------------------------------------- */
+/* TC-05: read chan khi rong va thuc day khi co du lieu */
 struct blocking_io_ctx {
 	int fd;
 	uint8_t buf[64];
@@ -640,7 +616,7 @@ static int test_tc05_read_blocks_and_wakes(void)
 
 	printf("[PASS] TC-05 (slept %" PRIu64 " ms, woke in %" PRIu64 " ms)\n",
 	       ctx.t_end - ctx.t_start,
-	       ctx.t_end >= t_write ? ctx.t_end - t_write : 0ULL);
+	       ctx.t_end >= t_write ? ctx.t_end - t_write : UINT64_C(0));
 	rc = 0;
 
 out:
@@ -651,9 +627,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-06: read() when empty & no writers -> EOF (immediate and sleeping)
- * ------------------------------------------------------------------------- */
+/* TC-06: read tra ve EOF khi rong va het writer */
 static int test_tc06_read_eof(void)
 {
 	int rfd = -1, wfd1 = -1, wfd2 = -1;
@@ -668,7 +642,6 @@ static int test_tc06_read_eof(void)
 	if (drain_device(g_dev0) != 0)
 		return -1;
 
-	/* Part A: immediate EOF when no writers are open */
 	rfd = open(g_dev0, O_RDONLY);
 	if (rfd < 0) {
 		fprintf(stderr, "  FAIL: open(O_RDONLY) failed\n");
@@ -683,7 +656,6 @@ static int test_tc06_read_eof(void)
 		return -1;
 	}
 
-	/* Part B: sleeping reader wakes with 0 ONLY after the last writer closes */
 	wfd1 = open(g_dev0, O_WRONLY);
 	wfd2 = open(g_dev0, O_WRONLY);
 	rfd = open(g_dev0, O_RDONLY);
@@ -712,7 +684,6 @@ static int test_tc06_read_eof(void)
 		goto out;
 	}
 
-	/* Close first writer: 1 writer still open, reader MUST stay asleep */
 	close(wfd1);
 	wfd1 = -1;
 	sleep_ms(100);
@@ -722,7 +693,6 @@ static int test_tc06_read_eof(void)
 		goto out;
 	}
 
-	/* Close last writer: reader MUST wake up and return 0 */
 	uint64_t t_close = monotonic_ms();
 	close(wfd2);
 	wfd2 = -1;
@@ -753,9 +723,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-07: write() when space available -> partial write (>64B) returns saved count
- * ------------------------------------------------------------------------- */
+/* TC-07: ghi tung phan khi kich thuoc > 64B */
 static int test_tc07_write_partial(void)
 {
 	int wfd = -1, rfd = -1;
@@ -799,7 +767,6 @@ static int test_tc07_write_partial(void)
 		goto out;
 	}
 
-	/* Write 512B (>64B) when exactly 100B are free: must save 100B and return 100 */
 	n = write(wfd, bigbuf, sizeof(bigbuf));
 	if (n != (ssize_t)free_space) {
 		fprintf(stderr, "  FAIL: partial write expected %zu, got %zd (errno=%d)\n",
@@ -807,7 +774,6 @@ static int test_tc07_write_partial(void)
 		goto out;
 	}
 
-	/* Verify exact buffer contents: prebuf + first 100 bytes of bigbuf */
 	if (read_exact_blocking(rfd, verify, g_capacity) != (ssize_t)g_capacity) {
 		fprintf(stderr, "  FAIL: verification read failed\n");
 		goto out;
@@ -833,9 +799,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-08: write() when buffer full -> sleeps -> resumes when reader frees space
- * ------------------------------------------------------------------------- */
+/* TC-08: write chan khi day va tiep tuc khi reader doc bot */
 static int test_tc08_write_blocks_and_wakes(void)
 {
 	int wfd = -1, rfd = -1;
@@ -893,7 +857,6 @@ static int test_tc08_write_blocks_and_wakes(void)
 		goto out;
 	}
 
-	/* Free 128 bytes so the sleeping writer wakes up */
 	t_read = monotonic_ms();
 	if (read_exact_blocking(rfd, drainbuf, 128) != 128) {
 		fprintf(stderr, "  FAIL: reader failed to free 128 bytes\n");
@@ -919,7 +882,6 @@ static int test_tc08_write_blocks_and_wakes(void)
 		goto out;
 	}
 
-	/* Verify the 16-byte message sits cleanly at the tail of the stream */
 	size_t rem = g_capacity - 128U + (sizeof(tail_msg) - 1);
 	if (read_exact_blocking(rfd, drainbuf, rem) != (ssize_t)rem) {
 		fprintf(stderr, "  FAIL: failed reading remaining %zu bytes\n", rem);
@@ -932,7 +894,7 @@ static int test_tc08_write_blocks_and_wakes(void)
 
 	printf("[PASS] TC-08 (slept %" PRIu64 " ms, woke in %" PRIu64 " ms)\n",
 	       ctx.t_end - ctx.t_start,
-	       ctx.t_end >= t_read ? ctx.t_end - t_read : 0ULL);
+	       ctx.t_end >= t_read ? ctx.t_end - t_read : UINT64_C(0));
 	rc = 0;
 
 out:
@@ -946,9 +908,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-09: Concurrent atomic writes <= 64B (8 writers x 2000 x 64B, odd-chunk read)
- * ------------------------------------------------------------------------- */
+/* TC-09: ghi nguyen tu <= 64B da luong */
 #define TC09_WRITERS     8U
 #define TC09_PER_WRITER  2000U
 
@@ -1008,7 +968,7 @@ struct tc09_reader_arg {
 static void *tc09_reader_fn(void *arg)
 {
 	struct tc09_reader_arg *ra = (struct tc09_reader_arg *)arg;
-	uint8_t rbuf[37]; /* odd size forces non-64B-aligned free space in ring buffer */
+	uint8_t rbuf[37];
 	uint8_t frame[ATOMIC_WRITE_MAX];
 	size_t frame_pos = 0;
 
@@ -1110,7 +1070,6 @@ static int test_tc09_atomic_write_64b(void)
 		wargs[i].write_errors = &write_errors;
 		if (pthread_create(&wtids[i], NULL, tc09_writer_fn, &wargs[i]) != 0) {
 			fprintf(stderr, "  FAIL: writer thread %u creation failed\n", i);
-			/* Let already-started threads fail gracefully? Fatal setup error. */
 			return -1;
 		}
 	}
@@ -1143,9 +1102,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-10: O_NONBLOCK on read (empty), write (full), and write 64B (<64B free)
- * ------------------------------------------------------------------------- */
+/* TC-10: che do O_NONBLOCK va ghi 64B khi thieu cho */
 static int test_tc10_nonblock(void)
 {
 	int wfd = -1, rfd = -1;
@@ -1172,7 +1129,6 @@ static int test_tc10_nonblock(void)
 		goto out;
 	}
 
-	/* 10a: read() on empty buffer with writer open -> EAGAIN */
 	errno = 0;
 	n = read(rfd, buf64, sizeof(buf64));
 	if (n != -1 || errno != EAGAIN) {
@@ -1181,7 +1137,6 @@ static int test_tc10_nonblock(void)
 		goto out;
 	}
 
-	/* 10b: write() on full buffer -> EAGAIN */
 	if (write_all_nonblock(wfd, fill, g_capacity) != (ssize_t)g_capacity) {
 		fprintf(stderr, "  FAIL: 10b failed to fill buffer\n");
 		goto out;
@@ -1201,7 +1156,6 @@ static int test_tc10_nonblock(void)
 		goto out;
 	}
 
-	/* 10c: free 32B (<64B); atomic 64B write MUST return -1 / EAGAIN, not partial write */
 	n = read(rfd, buf64, 32);
 	if (n != 32) {
 		fprintf(stderr, "  FAIL: 10c failed to read 32B (n=%zd)\n", n);
@@ -1216,7 +1170,6 @@ static int test_tc10_nonblock(void)
 		goto out;
 	}
 
-	/* Confirm those 32B are still free (atomic 64B write did not partially modify buffer) */
 	n = write(wfd, buf64, 32);
 	if (n != 32) {
 		fprintf(stderr, "  FAIL: 10c expected 32B still free, write(32) returned %zd\n", n);
@@ -1236,9 +1189,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-11: Signal (SIGUSR1 without SA_RESTART) interrupts sleeping read & write
- * ------------------------------------------------------------------------- */
+/* TC-11: signal SIGUSR1 ngat read/write dang ngu */
 static volatile sig_atomic_t g_sigusr1_hits = 0;
 
 static void sigusr1_handler(int signo)
@@ -1264,7 +1215,7 @@ static int test_tc11_signal_eintr(void)
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = sigusr1_handler;
 	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = 0; /* Explicitly NO SA_RESTART so -ERESTARTSYS surfaces as EINTR */
+	sa.sa_flags = 0;
 	g_sigusr1_hits = 0;
 
 	if (sigaction(SIGUSR1, &sa, &old_sa) != 0) {
@@ -1279,7 +1230,6 @@ static int test_tc11_signal_eintr(void)
 		goto out;
 	}
 
-	/* 11a: Interrupt sleeping read() */
 	memset(&ctx, 0, sizeof(ctx));
 	ctx.fd = rfd;
 	ctx.len = 32;
@@ -1306,7 +1256,6 @@ static int test_tc11_signal_eintr(void)
 		goto out;
 	}
 
-	/* 11b: Interrupt sleeping write() on full buffer */
 	fill = malloc(g_capacity);
 	if (!fill)
 		goto out;
@@ -1358,9 +1307,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-12: Invalid user pointers (NULL and PROT_NONE) -> EFAULT, buffer unchanged
- * ------------------------------------------------------------------------- */
+/* TC-12: con tro user loi tra EFAULT, buffer khong doi */
 static int test_tc12_efault_buffer_unchanged(void)
 {
 	int wfd = -1, rfd = -1;
@@ -1388,14 +1335,12 @@ static int test_tc12_efault_buffer_unchanged(void)
 		goto out;
 	}
 
-	/* Seed ring buffer with known sentinel data */
 	if (write_all_blocking(wfd, (const uint8_t *)sentinel, sizeof(sentinel) - 1) !=
 	    (ssize_t)(sizeof(sentinel) - 1)) {
 		fprintf(stderr, "  FAIL: sentinel write failed\n");
 		goto out;
 	}
 
-	/* 12a: read(NULL) -> EFAULT (volatile avoids compile-time -Wnonnull) */
 	void *volatile null_ptr = NULL;
 
 	errno = 0;
@@ -1406,7 +1351,6 @@ static int test_tc12_efault_buffer_unchanged(void)
 		goto out;
 	}
 
-	/* 12b: read(PROT_NONE) -> EFAULT */
 	errno = 0;
 	n = read(rfd, bad_ptr, 16);
 	if (n != -1 || errno != EFAULT) {
@@ -1415,7 +1359,6 @@ static int test_tc12_efault_buffer_unchanged(void)
 		goto out;
 	}
 
-	/* 12c: write(NULL) -> EFAULT */
 	errno = 0;
 	n = write(wfd, null_ptr, 16);
 	if (n != -1 || errno != EFAULT) {
@@ -1424,7 +1367,6 @@ static int test_tc12_efault_buffer_unchanged(void)
 		goto out;
 	}
 
-	/* 12d: write(PROT_NONE) -> EFAULT */
 	errno = 0;
 	n = write(wfd, bad_ptr, 16);
 	if (n != -1 || errno != EFAULT) {
@@ -1433,7 +1375,6 @@ static int test_tc12_efault_buffer_unchanged(void)
 		goto out;
 	}
 
-	/* Verify ring buffer content is completely unchanged */
 	memset(verify, 0, sizeof(verify));
 	n = read(rfd, verify, sizeof(verify));
 	if (n != (ssize_t)(sizeof(sentinel) - 1) ||
@@ -1464,9 +1405,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-13: poll() POLLIN / POLLOUT / POLLHUP across empty/data/full/EOF states
- * ------------------------------------------------------------------------- */
+/* TC-13: kiem tra poll POLLIN / POLLOUT / POLLHUP */
 struct delayed_write_arg {
 	int wfd;
 	unsigned int delay_ms;
@@ -1508,7 +1447,6 @@ static int test_tc13_poll(void)
 		goto out;
 	}
 
-	/* State 1: Empty with writer open -> !POLLIN, !POLLHUP, POLLOUT */
 	pfd.fd = rfd;
 	pfd.events = POLLIN;
 	pfd.revents = 0;
@@ -1525,7 +1463,6 @@ static int test_tc13_poll(void)
 		goto out;
 	}
 
-	/* State 2: Partially filled (64B) -> POLLIN and POLLOUT */
 	if (write_all_blocking(wfd, fill, 64) != 64)
 		goto out;
 	pfd.fd = rfd;
@@ -1545,7 +1482,6 @@ static int test_tc13_poll(void)
 		goto out;
 	}
 
-	/* State 3: Full -> POLLIN and !POLLOUT */
 	if (write_all_blocking(wfd, fill, g_capacity - 64U) != (ssize_t)(g_capacity - 64U))
 		goto out;
 	pfd.fd = rfd;
@@ -1565,7 +1501,6 @@ static int test_tc13_poll(void)
 		goto out;
 	}
 
-	/* State 4: Blocking poll(POLLIN) wakes up when writer writes */
 	if (read_exact_blocking(rfd, drainbuf, g_capacity) != (ssize_t)g_capacity)
 		goto out;
 	{
@@ -1589,7 +1524,6 @@ static int test_tc13_poll(void)
 			goto out;
 	}
 
-	/* State 5: Writer closed while empty -> POLLHUP */
 	close(wfd);
 	wfd = -1;
 	pfd.fd = rfd;
@@ -1615,10 +1549,7 @@ out:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * TC-15: Multi-threaded stress test (default 4 writers + 4 readers, >= 60s)
- *        Self-verifying 64B packets: magic(4) + writer_id(4) + seq(8) + payload(44) + crc32(4)
- * ------------------------------------------------------------------------- */
+/* TC-15: stress test da luong (4W + 4R, >= 60s) */
 struct __attribute__((packed)) sbpipe_packet {
 	uint32_t magic;
 	uint32_t writer_id;
@@ -1916,7 +1847,6 @@ static int test_tc15_stress(void)
 	uint64_t elapsed_ms = monotonic_ms() - t_start;
 	pthread_barrier_destroy(&sh.barrier);
 
-	/* Verify every single (writer_id, seq) was received exactly once */
 	uint64_t total_sent = 0;
 	uint64_t total_recv = 0;
 	uint64_t total_dups = 0;
@@ -1984,9 +1914,6 @@ cleanup_alloc:
 	return rc;
 }
 
-/* -------------------------------------------------------------------------
- * Test registry & CLI
- * ------------------------------------------------------------------------- */
 struct test_entry {
 	const char *id;
 	int (*fn)(void);
@@ -2031,7 +1958,6 @@ int main(int argc, char **argv)
 	size_t ntests = sizeof(g_tests) / sizeof(g_tests[0]);
 	int passed = 0, failed = 0;
 
-	/* Line-buffer stdout so logs stay ordered when redirected */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	for (int i = 1; i < argc; i++) {

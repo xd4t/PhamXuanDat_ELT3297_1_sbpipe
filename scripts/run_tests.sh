@@ -2,10 +2,6 @@
 set -u
 set -o pipefail
 
-# =============================================================================
-# sbpipe (ELT3297) Unified Automated Test Runner (TC-01 .. TC-16)
-# =============================================================================
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DRIVER_DIR="${ROOT_DIR}/driver"
@@ -83,7 +79,6 @@ mkdir -p "${LOG_DIR}"
 TEST_LOG="${LOG_DIR}/test_run.log"
 DMESG_LOG="${LOG_DIR}/dmesg.log"
 
-# Tee all stdout/stderr to the full unmodified test log
 exec > >(tee -a "${TEST_LOG}") 2>&1
 
 declare -a TC_ORDER=(
@@ -127,7 +122,6 @@ load_module() {
     local params="${1:-}"
     unload_module || return 1
     if [[ -n "${params}" ]]; then
-        # shellcheck disable=SC2086
         insmod "${DRIVER_KO}" ${params} || return 1
     else
         insmod "${DRIVER_KO}" || return 1
@@ -136,10 +130,8 @@ load_module() {
 }
 
 cleanup_on_exit() {
-    # Ensure fd 3 is closed if left open by an interrupted TC-14
     exec 3<&- 2>/dev/null || true
     if [[ "${FAULT_TEST}" -eq 1 ]]; then
-        # Never leave a fault-injected module loaded
         unload_module 2>/dev/null || true
     fi
 }
@@ -155,9 +147,6 @@ echo "Stress cfg : duration=${STRESS_DURATION}s writers=${STRESS_WRITERS} reader
 echo "Log dir    : ${LOG_DIR}"
 echo "============================================================================="
 
-# -----------------------------------------------------------------------------
-# Step 1: Build driver and test binary
-# -----------------------------------------------------------------------------
 echo "[BUILD] Building driver in ${DRIVER_DIR}..."
 if [[ ! -d "${DRIVER_DIR}" ]]; then
     echo "ERROR: Driver directory not found: ${DRIVER_DIR}" >&2
@@ -167,7 +156,7 @@ fi
 make -C "${DRIVER_DIR}" clean
 if [[ "${FAULT_TEST}" -eq 1 ]]; then
     echo "[BUILD] Compiling fault-injected driver (-DSBPIPE_BUG_NOLOCK)..."
-    make -C "${DRIVER_DIR}" EXTRA_CFLAGS="-DSBPIPE_BUG_NOLOCK" KCPPFLAGS="-DSBPIPE_BUG_NOLOCK"
+    make -C "${DRIVER_DIR}" fault-nolock
 else
     make -C "${DRIVER_DIR}"
 fi
@@ -184,9 +173,6 @@ if [[ ! -x "${TEST_BIN}" ]]; then
     exit 1
 fi
 
-# -----------------------------------------------------------------------------
-# Step 2: Mark dmesg baseline before loading module and running tests
-# -----------------------------------------------------------------------------
 DMESG_MARKER="SBPIPE_TEST_START_${RUN_ID}"
 DMESG_BASE_LINES="$(dmesg | wc -l)"
 USE_KMSG_MARKER=0
@@ -194,7 +180,6 @@ if echo "${DMESG_MARKER}" > /dev/kmsg 2>/dev/null; then
     USE_KMSG_MARKER=1
 fi
 
-# Load default module (capacity=4096)
 echo "[SETUP] Loading ${DRIVER_KO} (default capacity=4096)..."
 if ! load_module; then
     echo "ERROR: Failed to load ${DRIVER_KO} or /dev/sbpipe{0,1} did not appear." >&2
@@ -216,14 +201,10 @@ run_c_tc() {
     fi
 }
 
-# -----------------------------------------------------------------------------
-# Step 3: Execute TC-01 .. TC-15
-# -----------------------------------------------------------------------------
-
-# TC-01: Auto-create /dev/sbpipe0, /dev/sbpipe1 & independence
+# TC-01: tu tao /dev/sbpipe0, /dev/sbpipe1 va doc lap trang thai
 run_c_tc "TC-01" 30 --capacity 4096
 
-# TC-02: Module parameter capacity (default 4096 and custom capacity=256)
+# TC-02: tham so module capacity (mac dinh 4096 va 256)
 tc02_ok=1
 if ! timeout --signal=TERM --kill-after=5 30 "${TEST_BIN}" --test TC-02 --capacity 4096; then
     tc02_ok=0
@@ -245,7 +226,6 @@ else
     echo "[FAIL] TC-02: Failed to load module with capacity=256"
     tc02_ok=0
 fi
-# Restore default capacity=4096 for subsequent tests
 echo "[INFO] TC-02: Restoring sbpipe.ko with default capacity=4096..."
 if ! load_module; then
     echo "[FAIL] TC-02: Failed to restore default module"
@@ -257,7 +237,7 @@ else
     record_result "TC-02" "FAIL"
 fi
 
-# TC-03 .. TC-13
+# TC-03 .. TC-13: cac test chuc nang va dong bo
 run_c_tc "TC-03" 30 --capacity 4096
 run_c_tc "TC-04" 30 --capacity 4096
 run_c_tc "TC-05" 30 --capacity 4096
@@ -270,7 +250,7 @@ run_c_tc "TC-11" 30 --capacity 4096
 run_c_tc "TC-12" 30 --capacity 4096
 run_c_tc "TC-13" 30 --capacity 4096
 
-# TC-14: rmmod refused while open; succeeds after close & cleans up /dev/sbpipe*
+# TC-14: tu choi rmmod khi con mo file, go sach sau khi dong
 echo "[RUN ] TC-14: rmmod refused when file open; clean removal after close"
 tc14_ok=1
 if exec 3</dev/sbpipe0; then
@@ -304,7 +284,6 @@ else
     tc14_ok=0
 fi
 
-# Reload module for TC-15
 if ! load_module; then
     echo "  FAIL: failed to reload sbpipe.ko after TC-14"
     tc14_ok=0
@@ -317,7 +296,7 @@ else
     record_result "TC-14" "FAIL"
 fi
 
-# TC-15: Multi-threaded stress test (default 4W + 4R, >= 60s, CRC32 + bitmap)
+# TC-15: stress test da luong (4W + 4R, >= 60s)
 STRESS_TIMEOUT=$((STRESS_DURATION + 45))
 run_c_tc "TC-15" "${STRESS_TIMEOUT}" \
     --capacity 4096 \
@@ -325,13 +304,10 @@ run_c_tc "TC-15" "${STRESS_TIMEOUT}" \
     --writers "${STRESS_WRITERS}" \
     --readers "${STRESS_READERS}"
 
-# Unload module cleanly before checking final dmesg
 echo "[CLEANUP] Unloading sbpipe.ko..."
 unload_module || echo "[WARN] Could not unload sbpipe.ko during final cleanup"
 
-# -----------------------------------------------------------------------------
-# Step 4: TC-16: dmesg kernel health check
-# -----------------------------------------------------------------------------
+# TC-16: kiem tra dmesg khong co loi kernel
 echo "[RUN ] TC-16: Inspecting dmesg for Oops, BUG, WARNING, Call Trace, sleeping-in-atomic"
 if [[ "${USE_KMSG_MARKER}" -eq 1 ]]; then
     dmesg | awk -v m="${DMESG_MARKER}" 'found { print } index($0, m) { found = 1; print }' > "${DMESG_LOG}"
@@ -348,9 +324,6 @@ else
     record_result "TC-16" "PASS"
 fi
 
-# -----------------------------------------------------------------------------
-# Step 5: Summary & Exit Code
-# -----------------------------------------------------------------------------
 echo ""
 echo "============================================================================="
 echo "TEST SUMMARY"

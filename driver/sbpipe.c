@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * ELT3297: sbpipe - pipe-like character device driver
- *
- * Evolved from simplebuf (step12.c). Provides two independent in-memory
- * stream devices (/dev/sbpipe0 and /dev/sbpipe1), each backed by a
- * configurable ring buffer with mutex synchronization, blocking/non-blocking
- * I/O, poll() support, and atomic writes up to 64 bytes.
- *
- * Optional fault-injection build flag (disabled by default):
- *   -DSBPIPE_BUG_NOLOCK : omit mutex locking in read()/write() to verify
- *                         that concurrency tests detect real race bugs.
- */
+/* driver ky tu dang pipe (sbpipe) - ELT3297 */
 
 #include <linux/init.h>
 #include <linux/module.h>
@@ -45,17 +34,17 @@ module_param(trace, int, 0444);
 MODULE_PARM_DESC(trace, "log each callback: 0 = off, 1 = on");
 
 struct sbpipe_dev {
-	char *buf;			/* ring buffer storage (capacity bytes) */
-	size_t capacity;		/* buffer size in bytes                 */
-	size_t head;			/* next byte index to read [0, cap)     */
-	size_t tail;			/* next byte index to write [0, cap)    */
-	size_t count;			/* valid bytes in buffer [0, cap]       */
-	unsigned int readers;		/* open fds with FMODE_READ             */
-	unsigned int writers;		/* open fds with FMODE_WRITE            */
-	struct mutex lock;		/* protects buffer state and counters   */
-	wait_queue_head_t readq;	/* readers waiting for data or EOF      */
-	wait_queue_head_t writeq;	/* writers waiting for free space       */
-	struct cdev cdev;		/* char-device registration             */
+	char *buf;
+	size_t capacity;
+	size_t head;
+	size_t tail;
+	size_t count;
+	unsigned int readers;
+	unsigned int writers;
+	struct mutex lock;
+	wait_queue_head_t readq;
+	wait_queue_head_t writeq;
+	struct cdev cdev;
 };
 
 static struct sbpipe_dev devs[SBPIPE_NDEVS];
@@ -67,6 +56,7 @@ static dev_t sbpipe_devt(int i)
 	return MKDEV(MAJOR(base_dev), MINOR(base_dev) + i);
 }
 
+/* co SBPIPE_BUG_NOLOCK bo khoa mutex de test bat loi tranh chap */
 static inline int sbpipe_rw_lock(struct sbpipe_dev *dev)
 {
 #ifdef SBPIPE_BUG_NOLOCK
@@ -152,7 +142,7 @@ static ssize_t sbpipe_read(struct file *file, char __user *buf,
 	while (READ_ONCE(dev->count) == 0) {
 		if (READ_ONCE(dev->writers) == 0) {
 			sbpipe_rw_unlock(dev);
-			return 0;	/* EOF: buffer empty and no writers */
+			return 0;
 		}
 		if (file->f_flags & O_NONBLOCK) {
 			sbpipe_rw_unlock(dev);
@@ -178,7 +168,6 @@ static ssize_t sbpipe_read(struct file *file, char __user *buf,
 	first = min_t(size_t, to_read, dev->capacity - head);
 	second = to_read - first;
 
-	/* Copy to user before advancing head/count so -EFAULT leaves buffer intact */
 	if (copy_to_user(buf, dev->buf + head, first)) {
 		sbpipe_rw_unlock(dev);
 		return -EFAULT;
@@ -215,7 +204,6 @@ static ssize_t sbpipe_write(struct file *file, const char __user *buf,
 	if (count == 0)
 		return 0;
 
-	/* Writes <= 64 bytes are atomic: require full space before committing */
 	need = (count <= SBPIPE_ATOMIC_LIMIT) ? count : 1;
 
 	if (sbpipe_rw_lock(dev))
@@ -252,7 +240,6 @@ static ssize_t sbpipe_write(struct file *file, const char __user *buf,
 		}
 	}
 
-	/* Stage from user space first so -EFAULT leaves ring buffer untouched */
 	if (copy_from_user(tmp, buf, to_write)) {
 		if (tmp != stack_tmp)
 			kvfree(tmp);
@@ -425,5 +412,5 @@ module_init(sbpipe_init);
 module_exit(sbpipe_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("ELT3297 Student");
+MODULE_AUTHOR("Pham Xuan Dat - 24020439");
 MODULE_DESCRIPTION("sbpipe: pipe-like character device driver with ring buffer and synchronization");
