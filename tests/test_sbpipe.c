@@ -1822,27 +1822,47 @@ static int test_tc15_stress(void)
 	uint64_t t_start = monotonic_ms();
 	sh.deadline_ms = t_start + (uint64_t)g_stress_duration * 1000ULL;
 
-	for (uint32_t i = 0; i < R; i++) {
+	uint32_t made_r = 0, made_w = 0;
+	bool create_failed = false;
+
+	for (uint32_t i = 0; i < R && !create_failed; i++) {
 		rargs[i].id = i;
 		rargs[i].sh = &sh;
 		if (pthread_create(&rtids[i], NULL, stress_reader_fn, &rargs[i]) != 0) {
 			fprintf(stderr, "  FAIL: reader thread %u create failed\n", i);
-			return -1;
+			create_failed = true;
+		} else {
+			made_r++;
 		}
 	}
-	for (uint32_t i = 0; i < W; i++) {
+	for (uint32_t i = 0; i < W && !create_failed; i++) {
 		wargs[i].id = i;
 		wargs[i].sh = &sh;
 		if (pthread_create(&wtids[i], NULL, stress_writer_fn, &wargs[i]) != 0) {
 			fprintf(stderr, "  FAIL: writer thread %u create failed\n", i);
-			return -1;
+			create_failed = true;
+		} else {
+			made_w++;
 		}
 	}
 
-	for (uint32_t i = 0; i < W; i++)
+	/* thread da tao dang cho o barrier, phai huy roi join de khong bi treo */
+	if (create_failed) {
+		for (uint32_t i = 0; i < made_r; i++)
+			pthread_cancel(rtids[i]);
+		for (uint32_t i = 0; i < made_w; i++)
+			pthread_cancel(wtids[i]);
+	}
+
+	for (uint32_t i = 0; i < made_w; i++)
 		pthread_join(wtids[i], NULL);
-	for (uint32_t i = 0; i < R; i++)
+	for (uint32_t i = 0; i < made_r; i++)
 		pthread_join(rtids[i], NULL);
+
+	if (create_failed) {
+		pthread_barrier_destroy(&sh.barrier);
+		goto cleanup_trackers;
+	}
 
 	uint64_t elapsed_ms = monotonic_ms() - t_start;
 	pthread_barrier_destroy(&sh.barrier);
