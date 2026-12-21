@@ -39,7 +39,6 @@ struct sbpipe_dev {
 	size_t head;
 	size_t tail;
 	size_t count;
-	unsigned int readers;
 	unsigned int writers;
 	struct mutex lock;
 	wait_queue_head_t readq;
@@ -89,8 +88,6 @@ static int sbpipe_open(struct inode *inode, struct file *file)
 	file->private_data = dev;
 
 	mutex_lock(&dev->lock);
-	if (file->f_mode & FMODE_READ)
-		dev->readers++;
 	if (file->f_mode & FMODE_WRITE)
 		WRITE_ONCE(dev->writers, dev->writers + 1);
 	mutex_unlock(&dev->lock);
@@ -109,8 +106,6 @@ static int sbpipe_release(struct inode *inode, struct file *file)
 	bool wake_readers = false;
 
 	mutex_lock(&dev->lock);
-	if ((file->f_mode & FMODE_READ) && dev->readers > 0)
-		dev->readers--;
 	if ((file->f_mode & FMODE_WRITE) && dev->writers > 0) {
 		WRITE_ONCE(dev->writers, dev->writers - 1);
 		if (dev->writers == 0)
@@ -160,8 +155,6 @@ static ssize_t sbpipe_read(struct file *file, char __user *buf,
 	}
 
 	avail = READ_ONCE(dev->count);
-	if (avail > dev->capacity)
-		avail = dev->capacity;
 	head = READ_ONCE(dev->head) % dev->capacity;
 
 	to_read = min_t(size_t, count, avail);
@@ -177,11 +170,9 @@ static ssize_t sbpipe_read(struct file *file, char __user *buf,
 		return -EFAULT;
 	}
 
+	/* copy xong moi doi head/count, nen loi EFAULT thi buffer van nguyen */
 	WRITE_ONCE(dev->head, (head + to_read) % dev->capacity);
-	if (dev->count >= to_read)
-		WRITE_ONCE(dev->count, dev->count - to_read);
-	else
-		WRITE_ONCE(dev->count, 0);
+	WRITE_ONCE(dev->count, dev->count - to_read);
 
 	sbpipe_rw_unlock(dev);
 	wake_up_interruptible(&dev->writeq);
@@ -199,7 +190,7 @@ static ssize_t sbpipe_write(struct file *file, const char __user *buf,
 	struct sbpipe_dev *dev = file->private_data;
 	char stack_tmp[SBPIPE_ATOMIC_LIMIT];
 	char *tmp;
-	size_t need, used, free_space, tail, to_write, first, second, new_count;
+	size_t need, used, free_space, tail, to_write, first, second;
 
 	if (count == 0)
 		return 0;
@@ -255,11 +246,9 @@ static ssize_t sbpipe_write(struct file *file, const char __user *buf,
 	if (second > 0)
 		memcpy(dev->buf, tmp + first, second);
 
+	/* ghi xong vao buf moi cap nhat tail/count */
 	WRITE_ONCE(dev->tail, (tail + to_write) % dev->capacity);
-	new_count = dev->count + to_write;
-	if (new_count > dev->capacity)
-		new_count = dev->capacity;
-	WRITE_ONCE(dev->count, new_count);
+	WRITE_ONCE(dev->count, dev->count + to_write);
 
 	if (tmp != stack_tmp)
 		kvfree(tmp);
@@ -345,7 +334,6 @@ static int __init sbpipe_init(void)
 		devs[i].head = 0;
 		devs[i].tail = 0;
 		devs[i].count = 0;
-		devs[i].readers = 0;
 		devs[i].writers = 0;
 		mutex_init(&devs[i].lock);
 		init_waitqueue_head(&devs[i].readq);
